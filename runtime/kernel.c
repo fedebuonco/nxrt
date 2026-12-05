@@ -20,10 +20,12 @@
 #define R_NOT_FOUND 0xF201
 #define R_INVALID_ENUM 0xF001
 #define R_OUT_OF_RESOURCE 0xD001
+#define R_OUT_OF_RANGE 0xEE01
 
 #define PSEUDO_THREAD 0xFFFF8000u
 #define PSEUDO_PROCESS 0xFFFF8001u
 #define WAITERS_BIT 0x40000000u
+#define MAX_WAIT_HANDLES 0x40  // WaitSynchronization's limit (ArgumentHandleCountMax)
 
 pthread_mutex_t g_klock = PTHREAD_MUTEX_INITIALIZER;
 static __thread KThread *t_cur;
@@ -90,6 +92,12 @@ uint32_t kernel_new_handle(KObject *o) {
     uint32_t h = handle_alloc(o);
     pthread_mutex_unlock(&g_klock);
     return h;
+}
+
+// a thread's handle (or the current thread's pseudo-handle); NULL for any other object
+static KThread *thread_get(uint32_t h) {
+    KObject *o = handle_get(h);
+    return o && o->type == KOBJ_THREAD ? (KThread *)o : NULL;
 }
 
 static void handle_close(uint32_t h) {
@@ -809,21 +817,21 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         break;
     }
     case 0x0C: {  // GetThreadPriority(_, handle)
-        KObject *o = handle_get((uint32_t)x[1]);
-        x[0] = o ? R_OK : R_INVALID_HANDLE;
-        x[1] = o ? (uint64_t)((KThread *)o)->prio : 0;
+        KThread *t = thread_get((uint32_t)x[1]);
+        x[0] = t ? R_OK : R_INVALID_HANDLE;
+        x[1] = t ? (uint64_t)t->prio : 0;
         break;
     }
     case 0x0D: {  // SetThreadPriority
-        KObject *o = handle_get((uint32_t)x[0]);
-        if (o) ((KThread *)o)->prio = (int)x[1];
-        x[0] = o ? R_OK : R_INVALID_HANDLE;
+        KThread *t = thread_get((uint32_t)x[0]);
+        if (t) t->prio = (int)x[1];
+        x[0] = t ? R_OK : R_INVALID_HANDLE;
         break;
     }
     case 0x0E: {  // GetThreadCoreMask(_, _, handle)
-        KObject *o = handle_get((uint32_t)x[2]);
-        x[0] = o ? R_OK : R_INVALID_HANDLE;
-        x[1] = o ? (uint64_t)((KThread *)o)->core : 0;
+        KThread *t = thread_get((uint32_t)x[2]);
+        x[0] = t ? R_OK : R_INVALID_HANDLE;
+        x[1] = t ? (uint64_t)t->core : 0;
         x[2] = 0xF;
         break;
     }
@@ -875,6 +883,10 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         break;
     case 0x18: {  // WaitSynchronization(_, handles, count, timeout)
         int32_t idx = -1;
+        if ((int32_t)x[2] < 0 || (int32_t)x[2] > MAX_WAIT_HANDLES) {
+            x[0] = R_OUT_OF_RANGE;
+            break;
+        }
         x[0] = svc_wait_synchronization(x[1], (int32_t)x[2], (int64_t)x[3], &idx);
         x[1] = (uint32_t)idx;
         break;
@@ -911,9 +923,9 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
     }
     case 0x24: x[0] = R_OK; x[1] = 0x81; break;  // GetProcessId
     case 0x25: {  // GetThreadId(_, handle)
-        KObject *o = handle_get((uint32_t)x[1]);
-        x[0] = o ? R_OK : R_INVALID_HANDLE;
-        x[1] = o ? ((KThread *)o)->id : 0;
+        KThread *t = thread_get((uint32_t)x[1]);
+        x[0] = t ? R_OK : R_INVALID_HANDLE;
+        x[1] = t ? t->id : 0;
         break;
     }
     case 0x26:  // Break
