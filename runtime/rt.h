@@ -93,7 +93,9 @@ Cpu *kernel_current_cpu(void);
 
 // ---- ipc.c
 typedef struct Service Service;
-int ipc_handle_request(Cpu *c, uint32_t handle);
+// The message is at c->tpidrro; msg_size is the room the reply has there (0x100 for the thread's IPC area, the
+// caller's size for SendSyncRequestWithUserBuffer).
+int ipc_handle_request(Cpu *c, uint32_t handle, uint64_t msg_size);
 uint32_t ipc_connect_named_port(const char *name);
 
 // ---- in-place reboot (main.c): switch seeds or go back to the start screen without leaving the process
