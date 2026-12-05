@@ -32,7 +32,31 @@ Service *service_lookup(const char *name) {
     return service_new(name, stub_handler, NULL);
 }
 
-void ipc_return_object(IpcResp *resp, Service *s) { resp->objects[resp->nobjects++] = s; }
+#define IPC_SLOTS 8                   // IpcReq / IpcResp keep 8 of each buffer, handle and domain-object kind
+#define R_IPC_REPLY_TOO_LARGE 0xDC01  // the reply doesn't fit the caller's message area
+
+void ipc_return_object(IpcResp *resp, Service *s) {
+    if (resp->nobjects >= IPC_SLOTS) {
+        LOG("[ipc] %s: more than %d objects in one reply, dropped\n", s->name, IPC_SLOTS);
+        return;
+    }
+    resp->objects[resp->nobjects++] = s;
+}
+
+// The header has room for 15 descriptors of a kind (13 C descriptors); IpcReq keeps 8. The message is still walked in
+// full, so the raw data is found where the guest put it; the ones past the 8th are dropped.
+static int ipc_slots(int n, const char *what, const Service *s) {
+    if (n <= IPC_SLOTS) return n;
+    LOG("[ipc] %s: %d %s in one request, keeping %d\n", s->name, n, what, IPC_SLOTS);
+    return IPC_SLOTS;
+}
+
+// A reply's handles go in 8-slot arrays (new_sessions are the returned objects that become move handles), and its
+// data comes from the 0x200-byte resp->data.
+static bool reply_fits_resp(const IpcResp *resp, int new_sessions) {
+    return resp->ncopy >= 0 && resp->ncopy <= IPC_SLOTS && resp->nmove >= 0 &&
+           resp->nmove + new_sessions <= IPC_SLOTS && resp->data_size <= sizeof resp->data;
+}
 
 static uint32_t session_new(Service *s) {
     KSession *k = calloc(1, sizeof *k);
@@ -78,7 +102,8 @@ static uint64_t buf_addr(const uint32_t *w) {
 // TIPC (the "tiny IPC" Horizon 12 added; SDK 12+ talks to sm: with it): the message type is 16 + the command id,
 // 15 closes the session; the raw data words follow the header directly (no SFCI / SFCO header, no padding, no
 // domains). The reply: result in the first raw word, then the output data; handles in the special header.
-static int tipc_request(Cpu *c, KSession *sess, uint32_t handle, IpcReq *req, uint32_t *raw, uint32_t raw_words) {
+static int tipc_request(Cpu *c, KSession *sess, uint32_t handle, IpcReq *req, uint32_t *raw, uint32_t raw_words,
+                        uint64_t msg_size) {
     uint32_t *msg = (uint32_t *)(uintptr_t)c->tpidrro;
     if (req->type == 15) {
         LOG("[ipc] close session %s (handle %x, tipc)\n", sess->svc->name, handle);
@@ -90,8 +115,16 @@ static int tipc_request(Cpu *c, KSession *sess, uint32_t handle, IpcReq *req, ui
     req->data = (const uint8_t *)raw;
     req->data_size = raw_words * 4;
     sess->svc->handler(sess->svc, req, &resp);
+    // header, handle descriptor and handles, result word, data
+    int nhandles = resp.ncopy + resp.nmove + resp.nobjects;
+    uint64_t end = 4 * (2 + (nhandles ? 1 + nhandles : 0) + 1) + (uint64_t)resp.data_size;
+    if (!reply_fits_resp(&resp, resp.nobjects) || end > msg_size) {
+        LOG("[ipc] %s cmd %u (tipc): reply of %llu bytes, %d+%d+%d handles doesn't fit (room %llu)\n", sess->svc->name,
+            req->cmd, (unsigned long long)end, resp.ncopy, resp.nmove, resp.nobjects, (unsigned long long)msg_size);
+        return R_IPC_REPLY_TOO_LARGE;
+    }
     for (int i = 0; i < resp.nobjects; i++) resp.move_handles[resp.nmove++] = session_new(resp.objects[i]);
-    memset(msg, 0, 0x100);
+    memset(msg, 0, msg_size < 0x100 ? msg_size : 0x100);
     uint32_t data_words = 1 + (resp.data_size + 3) / 4;
     int has_handles = resp.ncopy || resp.nmove;
     msg[0] = req->type;
@@ -107,7 +140,7 @@ static int tipc_request(Cpu *c, KSession *sess, uint32_t handle, IpcReq *req, ui
     return 0;
 }
 
-int ipc_handle_request(Cpu *c, uint32_t handle) {
+int ipc_handle_request(Cpu *c, uint32_t handle, uint64_t msg_size) {
     KObject *o = handle_get(handle);
     if (!o || o->type != KOBJ_SESSION) {
         LOG("[ipc] SendSyncRequest on bad handle %x\n", handle);
@@ -125,40 +158,45 @@ int ipc_handle_request(Cpu *c, uint32_t handle) {
     if (msg[1] & 0x80000000u) {
         uint32_t hd = *p++;
         if (hd & 1) { req.pid = p[0] | ((uint64_t)p[1] << 32); p += 2; }
-        req.ncopy = (hd >> 1) & 0xF;
-        req.nmove = (hd >> 5) & 0xF;
-        for (int i = 0; i < req.ncopy; i++) req.copy_handles[i] = *p++;
-        for (int i = 0; i < req.nmove; i++) req.move_handles[i] = *p++;
+        int ncopy = (hd >> 1) & 0xF, nmove = (hd >> 5) & 0xF;
+        req.ncopy = ipc_slots(ncopy, "copy handles", sess->svc);
+        req.nmove = ipc_slots(nmove, "move handles", sess->svc);
+        for (int i = 0; i < ncopy; i++, p++)
+            if (i < req.ncopy) req.copy_handles[i] = *p;
+        for (int i = 0; i < nmove; i++, p++)
+            if (i < req.nmove) req.move_handles[i] = *p;
     }
+    req.nx = ipc_slots(nx, "X buffers", sess->svc);
     for (int i = 0; i < nx; i++, p += 2) {
+        if (i >= req.nx) continue;
         req.x[i].addr = p[1] | ((uint64_t)((p[0] >> 12) & 0xF) << 32) | ((uint64_t)((p[0] >> 6) & 0x7) << 36);
         req.x[i].size = p[0] >> 16;
     }
-    req.nx = nx;
+    req.na = ipc_slots(na, "A buffers", sess->svc);
     for (int i = 0; i < na; i++, p += 3) {
+        if (i >= req.na) continue;
         req.a[i].size = p[0] | ((uint64_t)((p[2] >> 24) & 0xF) << 32);
         req.a[i].addr = buf_addr(p);
     }
-    req.na = na;
+    req.nb = ipc_slots(nb, "B buffers", sess->svc);
     for (int i = 0; i < nb; i++, p += 3) {
+        if (i >= req.nb) continue;
         req.b[i].size = p[0] | ((uint64_t)((p[2] >> 24) & 0xF) << 32);
         req.b[i].addr = buf_addr(p);
     }
-    req.nb = nb;
     uint32_t *raw = p;
     // raw data is aligned to 16 bytes relative to the message start
     uint32_t *aligned = (uint32_t *)(((uintptr_t)raw + 15) & ~(uintptr_t)15);
     if (cflags >= 2) {
         uint32_t *cdesc = raw + raw_words;
-        int ncd = cflags == 2 ? 1 : (int)cflags - 2;
-        for (int i = 0; i < ncd; i++) {
+        req.nc = ipc_slots(cflags == 2 ? 1 : (int)cflags - 2, "C buffers", sess->svc);
+        for (int i = 0; i < req.nc; i++) {
             req.c[i].addr = cdesc[2 * i] | ((uint64_t)(cdesc[2 * i + 1] & 0xFFFF) << 32);
             req.c[i].size = cdesc[2 * i + 1] >> 16;
         }
-        req.nc = ncd;
     }
 
-    if (req.type >= 15) return tipc_request(c, sess, handle, &req, raw, raw_words);
+    if (req.type >= 15) return tipc_request(c, sess, handle, &req, raw, raw_words, msg_size);
     if (req.type == 2) {  // close
         LOG("[ipc] close session %s (handle %x)\n", sess->svc->name, handle);
         if (!sess->domain) service_release(sess->svc);  // (a domain's objects stay: closed one by one)
@@ -181,8 +219,9 @@ int ipc_handle_request(Cpu *c, uint32_t handle) {
                 }
                 goto write_response;
             }
-            req.ndomain_in = nin;
-            for (int i = 0; i < nin; i++) req.domain_in_objs[i] = *(uint32_t *)(payload + 16 + dsize + 4 * i);
+            req.ndomain_in = ipc_slots(nin, "domain objects", sess->svc);
+            for (int i = 0; i < req.ndomain_in; i++)
+                req.domain_in_objs[i] = *(uint32_t *)(payload + 16 + dsize + 4 * i);
             payload += 16;
         }
         if (memcmp(payload, "SFCI", 4)) {
@@ -227,6 +266,19 @@ int ipc_handle_request(Cpu *c, uint32_t handle) {
     }
 
 write_response:;
+    // the reply's end, before anything is written: header, handles, padding to 16, domain header, SFCO, data, ids
+    {
+        int new_sessions = dom ? 0 : resp.nobjects;
+        int nhandles = resp.ncopy + resp.nmove + new_sessions;
+        uintptr_t base = (uintptr_t)msg, hdr_end = base + 4 * (2 + (nhandles ? 1 + nhandles : 0));
+        uint64_t end = ((hdr_end + 15) & ~(uintptr_t)15) - base + (dom ? 16 : 0) + 16;
+        end += dom ? 4 * ((resp.data_size + 3) / 4 + (uint64_t)resp.nobjects) : resp.data_size;
+        if (!reply_fits_resp(&resp, new_sessions) || end > msg_size) {
+            LOG("[ipc] %s cmd %u: reply of %llu bytes, %d+%d+%d handles doesn't fit (room %llu)\n", sess->svc->name,
+                req.cmd, (unsigned long long)end, resp.ncopy, resp.nmove, new_sessions, (unsigned long long)msg_size);
+            return R_IPC_REPLY_TOO_LARGE;
+        }
+    }
     // returned objects: domain objects or new sessions
     uint32_t domain_out[8];
     int ndomain_out = 0;
@@ -241,7 +293,7 @@ write_response:;
             resp.move_handles[resp.nmove++] = session_new(resp.objects[i]);
         }
     }
-    memset(msg, 0, 0x100);
+    memset(msg, 0, msg_size < 0x100 ? msg_size : 0x100);
     uint32_t *w = msg;
     int has_handles = resp.ncopy || resp.nmove;
     uint32_t payload_words = 4 + (resp.data_size + 3) / 4;   // SFCO header + data

@@ -901,11 +901,11 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         x[1] = h;
         break;
     }
-    case 0x21: x[0] = ipc_handle_request(c, (uint32_t)x[0]); break;  // SendSyncRequest
+    case 0x21: x[0] = ipc_handle_request(c, (uint32_t)x[0], 0x100); break;  // SendSyncRequest
     case 0x22: {  // SendSyncRequestWithUserBuffer(buf, size, handle)
         uint64_t saved = c->tpidrro;
         c->tpidrro = x[0];
-        x[0] = ipc_handle_request(c, (uint32_t)x[2]);
+        x[0] = ipc_handle_request(c, (uint32_t)x[2], x[1]);
         c->tpidrro = saved;
         break;
     }
