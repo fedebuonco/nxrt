@@ -40,6 +40,26 @@ static void mkdirs(const char *path) {
     mkdir(p, 0755);
 }
 
+// false when any part of the copy failed: opening, reading, writing or closing (a full disk shows at fwrite or fclose)
+static bool copy_file(const char *src, const char *dst) {
+    FILE *in = fopen(src, "rb");
+    if (!in) return false;
+    FILE *out = fopen(dst, "wb");
+    if (!out) {
+        fclose(in);
+        return false;
+    }
+    char buf[65536];
+    size_t got;
+    bool ok = true;
+    while (ok && (got = fread(buf, 1, sizeof buf, in)) > 0) ok = fwrite(buf, 1, got, out) == got;
+    ok = ok && !ferror(in);
+    ok &= fclose(out) == 0;
+    fclose(in);
+    return ok;
+}
+
+// The number of files copied, or -1 when one of them (or a folder) couldn't be: a backup missing a file isn't one.
 static int copy_tree(const char *src, const char *dst) {
     DIR *d = opendir(src);
     if (!d) return -1;
@@ -51,16 +71,21 @@ static int copy_tree(const char *src, const char *dst) {
         char s[1100], t[1100];
         snprintf(s, sizeof s, "%s/%s", src, e->d_name);
         snprintf(t, sizeof t, "%s/%s", dst, e->d_name);
-        if (is_dir(s)) { int k = copy_tree(s, t); if (k > 0) n += k; continue; }
-        FILE *in = fopen(s, "rb"), *out = in ? fopen(t, "wb") : NULL;
-        if (in && out) {
-            char buf[65536];
-            size_t got;
-            while ((got = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, got, out);
-            n++;
+        if (is_dir(s)) {
+            int k = copy_tree(s, t);
+            if (k < 0) {
+                n = -1;
+                break;
+            }
+            n += k;
+            continue;
         }
-        if (in) fclose(in);
-        if (out) fclose(out);
+        if (!copy_file(s, t)) {
+            NX_LOGE(NX_LOG_SAVE, "backup: cannot copy %s to %s", s, t);
+            n = -1;
+            break;
+        }
+        n++;
     }
     closedir(d);
     return n;
@@ -91,6 +116,11 @@ static int backup(void) {
     snprintf(dst, sizeof dst, "%s/%s", root, stamp);
     if (is_dir(dst)) return -1;  // (two boots in one second)
     int n = copy_tree(src, dst);
+    if (n < 0) {  // drop the partial copy, and keep every older backup: they may be the only good ones
+        NX_LOGE(NX_LOG_SAVE, "backup of %s failed; nothing kept of it, older backups untouched", src);
+        plat_remove_tree(dst);
+        return -1;
+    }
     NX_LOGI(NX_LOG_SAVE, "backup of %s: %d files -> %s", src, n, dst);
     // keep the newest `keep` (the names sort by time)
     static char names[256][32];

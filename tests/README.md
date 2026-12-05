@@ -25,7 +25,7 @@ From a game project that includes `nxrt.mk`, `make test` does the same.
 | `test_hle_libc` | `runtime/hle/libc.c` | the host `mem*`/`str*` replacements: exact byte difference, `n == 0`, NUL handling, overlapping copies |
 | `test_gamelib_id` | `runtime/gamelib.h` | the game-code id: build-id bytes, uppercase hex, missing/short/bad NSO |
 | `test_settings` | `settings/settings.c` | defaults, first-section-wins, comments, CRLF, empty values, save→load→save idempotence |
-| `test_save` | `save/save.c` | save folder selection, once-per-boot backups, keeping the newest N, the list the UI shows, listeners |
+| `test_save` | `save/save.c` | save folder selection, once-per-boot backups, keeping the newest N, a file that can't be copied fails the backup (no pruning), the list the UI shows, listeners |
 | `test_mods` | `runtime/mods.c` | scanning, `disabled_mods`/`mod_order`, swaps and moves, the override priority |
 | `test_sha256` | `runtime/cache_sha256.h` | NIST vectors, padding boundaries, incremental updates |
 | `test_bindings` | `input/bindings.c` | default layout, name tables, capture/cancel/swap, the settings lines (needs SDL3) |

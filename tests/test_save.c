@@ -132,6 +132,27 @@ static void test_backups(void) {
     CHECK(access("save_backups/profile/save/20200101-000000", F_OK) != 0);
     CHECK(access("save_backups/profile/save/20200102-000000", F_OK) != 0);
 
+    // A file that can't be copied fails the whole backup: no partial folder is left, and since nothing new was made,
+    // no older backup is pruned (keep is 2 and there are 2).
+    write_file("profile/save/locked.dat", "three");
+    chmod("profile/save/locked.dat", 0);
+    FILE *probe = fopen("profile/save/locked.dat", "rb");
+    if (probe) {  // (root reads it anyway: nothing to test)
+        fclose(probe);
+        fprintf(stderr, "test_save: unreadable-file backup skipped (the file is still readable)\n");
+    } else {
+        char before[16][32];
+        int nbefore = nx_save_backups(before, 16, NULL, 0);
+        sleep(1);
+        CHECK_EQ(nx_save_backup_now(), -1);
+        char after[16][32];
+        int nafter = nx_save_backups(after, 16, NULL, 0);
+        CHECK_EQ(nafter, nbefore);
+        for (int i = 0; i < nafter && i < nbefore; i++) CHECK_STR(after[i], before[i]);
+    }
+    chmod("profile/save/locked.dat", 0644);
+    remove("profile/save/locked.dat");
+
     // The list respects max, and a missing backups folder is empty.
     char one[1][32];
     CHECK_EQ(nx_save_backups(one, 1, NULL, 0), 1);
