@@ -121,6 +121,9 @@ static void test_parse(const char *dir, const char *self) {
     CHECK(strstr(saved, "e = 42\n") != NULL);
     CHECK(strstr(saved, "unknown") == NULL);
     CHECK(strstr(saved, "malformed") == NULL);
+    char tmp[1100];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    CHECK(access(tmp, F_OK) != 0);  // written to <file>.tmp and renamed over the file: nothing left behind
 
     // Load what was saved again, in a fresh process (the static "loaded" guard makes it a one-shot in this one):
     // the child loads the file and settings_load writes it back; the second save must be byte-identical.
@@ -144,14 +147,54 @@ static void roundtrip_child(void) {
     exit(2);
 }
 
+// A settings file that exists but can't be read loads as defaults; saving must then leave it as it is.
+static void unreadable_child(void) {
+    register_sections();
+    settings_load();
+    CHECK(!loaded_found);
+    CHECK_EQ(st.a, 7);  // the default
+    settings_save();
+    exit(t_failures ? 1 : 0);
+}
+
+static void test_unreadable(const char *dir, const char *self) {
+    char path[1024];
+    snprintf(path, sizeof path, "%s/unreadable.ini", dir);
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL);
+    if (!f) return;
+    fputs("a = 99\n", f);
+    fclose(f);
+    chmod(path, 0200);  // write-only: it can't be read, yet a save could still replace it
+    FILE *probe = fopen(path, "r");
+    if (probe) {  // (root reads it anyway: nothing to test)
+        fclose(probe);
+        fprintf(stderr, "test_unreadable: skipped (the file is still readable without permissions)\n");
+    } else {
+        setenv("NXRT_SETTINGS", path, 1);
+        unsetenv("NXRT_SETTINGS_ROUNDTRIP");
+        char cmd[1400];
+        snprintf(cmd, sizeof cmd, "\"%s\" --unreadable", self);
+        CHECK_EQ(system(cmd), 0);
+    }
+    chmod(path, 0644);
+    char *kept = read_file(path);
+    CHECK(kept != NULL);
+    if (kept) CHECK_STR(kept, "a = 99\n");
+    free(kept);
+    remove(path);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--roundtrip")) roundtrip_child();
+    if (argc > 1 && !strcmp(argv[1], "--unreadable")) unreadable_child();
     char dir[] = "/tmp/nxrt-settings-XXXXXX";
     if (!mkdtemp(dir)) {
         perror("mkdtemp");
         return 2;
     }
     test_parse(dir, argv[0]);
+    test_unreadable(dir, argv[0]);
     // Remove the scratch directory's files.
     char p[1024];
     snprintf(p, sizeof p, "%s/test.ini", dir);

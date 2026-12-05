@@ -24,7 +24,7 @@ From a game project that includes `nxrt.mk`, `make test` does the same.
 | `test_romfs` | `runtime/romfs_build.c` | the generated RomFS image read back by an independent reader (header, hash buckets, directory/file entries, data offsets) |
 | `test_hle_libc` | `runtime/hle/libc.c` | the host `mem*`/`str*` replacements: exact byte difference, `n == 0`, NUL handling, overlapping copies |
 | `test_gamelib_id` | `runtime/gamelib.h` | the game-code id: build-id bytes, uppercase hex, missing/short/bad NSO |
-| `test_settings` | `settings/settings.c` | defaults, first-section-wins, comments, CRLF, empty values, save→load→save idempotence |
+| `test_settings` | `settings/settings.c` | defaults, first-section-wins, comments, CRLF, empty values, save→load→save idempotence, saves through a temp file, an unreadable file is never saved over |
 | `test_save` | `save/save.c` | save folder selection, once-per-boot backups, keeping the newest N, the list the UI shows, listeners |
 | `test_mods` | `runtime/mods.c` | scanning, `disabled_mods`/`mod_order`, swaps and moves, the override priority |
 | `test_sha256` | `runtime/cache_sha256.h` | NIST vectors, padding boundaries, incremental updates |
